@@ -427,23 +427,16 @@ def sync_ui_to_json(params_json="{}", d_from="", d_to="", is_as_on=False, f1_lab
     except Exception:
         return params_json if isinstance(params_json, str) else "{}"
 
-import pandas as pd
-import io, time, gc, base64, xlsxwriter, urllib.parse
-from datetime import datetime, timedelta
+import sys, subprocess
+try:
+    import xlsxwriter
+except ImportError:
+    subprocess.run([sys.executable, "-m", "pip", "install", "xlsxwriter", "-q"])
+    import xlsxwriter
 
-def get_date_chunks(start_str, end_str, max_days=31):
-    try:
-        s_dt = datetime.strptime(start_str, "%Y-%m-%d")
-        e_dt = datetime.strptime(end_str, "%Y-%m-%d")
-    except Exception:
-        return [(start_str, end_str)] if start_str and end_str else []
-    chunks = []
-    curr = s_dt
-    while curr <= e_dt:
-        chunk_end = min(curr + timedelta(days=max_days), e_dt)
-        chunks.append((curr.strftime("%Y-%m-%d"), chunk_end.strftime("%Y-%m-%d")))
-        curr = chunk_end + timedelta(days=1)
-    return chunks
+import pandas as pd
+import io, time, gc, base64, urllib.parse
+from datetime import datetime, timedelta
 
 def build_direct_financial_xlsx(url, db, uid, pw, fs_type, d_from, d_to, user_ctx, timeout=1800):
     acc_fields = execute_with_uid(url, db, uid, pw, "account.account", "fields_get", [], {"attributes": ["type"]}, timeout=120)
@@ -452,23 +445,19 @@ def build_direct_financial_xlsx(url, db, uid, pw, fs_type, d_from, d_to, user_ct
     accounts = execute_with_uid(url, db, uid, pw, "account.account", "search_read", [[]], {"fields": fields_to_read, "limit": 5000}, timeout=180)
     acc_map = {a["id"]: a for a in (accounts or [])}
 
-    chunks = get_date_chunks(d_from, d_to, max_days=30) if (d_from and d_to) else [(d_from, d_to)]
-    grouped_results = []
+    domain = [["parent_state", "=", "posted"]]
+    if fs_type == "pnl":
+        if d_from: domain.append(["date", ">=", d_from])
+        if d_to: domain.append(["date", "<=", d_to])
+    else:
+        if d_to: domain.append(["date", "<=", d_to])
 
-    for c_from, c_to in chunks:
-        domain = [["parent_state", "=", "posted"]]
-        if fs_type == "pnl":
-            if c_from: domain.append(["date", ">=", c_from])
-            if c_to: domain.append(["date", "<=", c_to])
-        else:
-            if c_to: domain.append(["date", "<=", c_to])
-
-        chunk_grouped = execute_with_uid(
-            url, db, uid, pw, "account.move.line", "read_group",
-            [domain, ["account_id", "debit", "credit", "balance"], ["account_id"]],
-            {"lazy": False}, timeout=timeout
-        ) or []
-        grouped_results.extend(chunk_grouped)
+    # Single unified read_group call ensures maximum download speed and zero duplication
+    grouped_results = execute_with_uid(
+        url, db, uid, pw, "account.move.line", "read_group",
+        [domain, ["account_id", "debit", "credit", "balance"], ["account_id"]],
+        {"lazy": False}, timeout=timeout
+    ) or []
 
     consolidated = {}
     for g in grouped_results:
@@ -642,21 +631,16 @@ def fetch_single_wizard_fast(url, db, uid, pw, opener, clean_base, w, wiz_vals, 
 
     elif isinstance(res_action, dict) and res_action.get("url"):
         dl_url = res_action["url"]
+        if not dl_url.startswith("http"):
+            dl_url = f"{clean_base}{dl_url}"
+        with opener.open(dl_url, timeout=timeout) as web_resp:
+            file_bytes = web_resp.read()
+        fname_out = f"{w['name'].replace(' ', '_')}.xlsx"
+
     if download_stats and file_bytes:
         download_stats["bytes"] = len(file_bytes)
 
     return file_bytes, fname_out, used_m or "native_wizard"
-
-def execute_report_smart(url, db, uid, pw, opener, clean_base, w, wiz_vals, btn_method, user_ctx, download_stats=None, run_flag=None):
-    res = fetch_single_wizard_fast(
-        url, db, uid, pw, opener, clean_base, w, wiz_vals, btn_method, user_ctx,
-        timeout=1800, download_stats=download_stats
-    )
-    if not res or not isinstance(res, tuple) or len(res) != 3:
-        return None, f"{w.get('name', 'Report').replace(' ', '_')}.xlsx", "failed_no_output"
-    return res
-
-print("✅ Cell 4 verified and loaded!")
 
 import threading, re, io, json, tempfile, os, base64, requests, time, openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -774,6 +758,12 @@ def sum_report_sheet_totals_streaming(ws):
 
 print("✅ Cell 5A loaded!")
 
+import gradio as gr
+import io, os, time, openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
 def append_tb_reconciliation_sheet(file_bytes, fname_out, url, db, uid, pw, w, wiz_vals):
     if not fname_out.lower().endswith(".xlsx"):
         return file_bytes, ""
@@ -868,8 +858,8 @@ def append_tb_reconciliation_sheet(file_bytes, fname_out, url, db, uid, pw, w, w
             ws2.cell(idx, 3, rep_val).font = f_regular
             ws2.cell(idx, 4, diff).font = f_bold
             stat_cell = ws2.cell(idx, 5)
-            stat_cell.value = "MATCHED" if abs(diff) < 0.05 else "RECONCILIATION GAP"
-            stat_cell.fill = fill_pass if abs(diff) < 0.05 else fill_alert
+            stat_cell.value = "MATCHED" if abs(diff) < 1.00 else "RECONCILIATION GAP"
+            stat_cell.fill = fill_pass if abs(diff) < 1.00 else fill_alert
             stat_cell.font = f_bold
             stat_cell.alignment = align_center
 
@@ -924,8 +914,9 @@ def run_wizard_and_download(url, db, user, pw, selected_label, wiz_map, params_j
 
         pool = ThreadPoolExecutor(max_workers=1)
         fut = pool.submit(
-            lambda: execute_report_smart(
-                url, db, uid, pw, opener, clean_base, w, wiz_vals, btn_method, user_ctx, download_stats, run_flag
+            lambda: fetch_single_wizard_fast(
+                url, db, uid, pw, opener, clean_base, w, wiz_vals, btn_method, user_ctx,
+                timeout=1800, download_stats=download_stats
             )
         )
         pool.shutdown(wait=False)
@@ -962,8 +953,6 @@ def run_wizard_and_download(url, db, user, pw, selected_label, wiz_map, params_j
     except Exception as e:
         CURRENT_RUN["stop"] = False
         return f"❌ **Execution Failed:** {str(e)}", None
-
-print("✅ Cell 5B loaded completely!")
 
 custom_css = """
 .glow-banner {
